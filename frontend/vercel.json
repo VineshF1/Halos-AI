@@ -4,6 +4,6 @@
   "outputDirectory": "dist",
   "installCommand": "npm install",
   "rewrites": [
-    { "source": "/api/v1/(.*)", "destination": "https://halos-ai.onrender.com/api/v1/$1" }
+    { "source": "/api/v1/(.*)", "destination": "https://halos-ai-adx0.onrender.com/api/v1/$1" }
   ]
 }
