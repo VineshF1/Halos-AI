@@ -98,7 +98,6 @@ flowchart TB
 | Component | URL |
 |-----------|-----|
 | Frontend  | https://halos-ai.vercel.app |
-| Backend   | https://halos-ai.onrender.com |
 
 ## Example Questions
 
