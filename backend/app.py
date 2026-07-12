@@ -17,7 +17,11 @@ import json
 import logging
 import os
 import re
+import sys
 from typing import Any
+
+# Ensure backend/ is on the path so local imports (config, rag_pipeline, etc.) resolve
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import psycopg2
 import psycopg2.extras
