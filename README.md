@@ -4,27 +4,27 @@ An AI-powered Formula 1 chatbot for trivia, statistics, and historical race data
 
 ## Overview
 
-Halos AI combines Retrieval-Augmented Generation (RAG) and Text-to-SQL pipelines to answer two distinct categories of F1 questions: open-ended knowledge/trivia queries and structured statistical queries. A query classifier routes each request to the appropriate pipeline, and LLM generates the final natural language response.
+ Halos AI combines Retrieval-Augmented Generation (RAG) and Text-to-SQL pipelines to answer two distinct categories of F1 questions: open-ended knowledge/trivia queries and structured statistical queries. A query classifier routes each request to the appropriate pipeline, and LLM generates the final natural language response.
 
 ## Features
 
-- Formula 1 trivia and historical knowledge retrieval
-- Race, driver, and constructor statistics lookup
-- Automatic query classification (RAG vs. SQL)
-- Wikipedia-based knowledge base
-- Natural language to SQL conversion
-- Modern chat interface
-- Backend status monitoring
+- Dual pipeline (RAG for trivia + Text-to-SQL for stats)
+- Automatic query classification
+- Hybrid search (BM25 + pgvector)
+- Query rewriting with conversation context
+- Input sanitization and prompt-injection detection
+- Rate limiting (per-IP sliding window)
+- Modern chat interface with backend status monitoring
 
 ## Architecture
 
 ```mermaid
 flowchart TB
     subgraph INGESTION["Ingestion Pipeline"]
-        A["<b>Wikipedia Pages</b><br/>68 URLs"] --> B["<b>Playwright Scraper</b>"]
-        B --> C["<b>Chunk Documents</b><br/>1513 Chunks"]
+        A["<b>Wikipedia Pages</b><br/>64 URLs"] --> B["<b>Playwright Scraper</b>"]
+        B --> C["<b>Chunk Documents</b><br/>1469 Chunks"]
         C --> D["<b>NVIDIA NV-Embed-v1</b>"]
-        D --> E["<b>Supabase + pgvector</b>"]
+        D --> E["<b>Neon + pgvector</b>"]
     end
 
     subgraph QUERY["Query Pipeline"]
@@ -33,7 +33,7 @@ flowchart TB
         H --> I["<b>NVIDIA NV-Embed-v1</b>"]
         I --> E
         E --> J["<b>Retrieve Chunks</b>"]
-        J --> K["<b>LLM</b><br/>via OpenRouter"]
+        J --> K["<b>LLM</b><br/>via NVIDIA Nemotron"]
         K --> L["<b>Final Answer</b>"]
     end
 
@@ -68,9 +68,9 @@ flowchart TB
 - Uvicorn
 
 ### AI & Data
-- LLM (Via OpenRouter)
+- LLM (NVIDIA Nemotron)
 - NVIDIA NV-Embed-v1
-- PostgreSQL (Supabase)
+- PostgreSQL (Neon)
 - pgvector
 
 ### Data Collection
@@ -84,14 +84,14 @@ flowchart TB
 ## Data Coverage
 
 ### Knowledge Base
-- 68 Wikipedia pages
-- 1,513 vector chunks
+- 64 Wikipedia pages
+- 1,469 vector chunks
 
 ### Statistics Database
 - Seasons: 2021–2026
 - 136 races
-- 2,410 race results
-- 2,389 qualifying results
+- 2,476 race results
+- 2,477 qualifying results
 
 ## Deployment
 
