@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import type { Message } from "../types";
-import { sendMessage, wakeUpBackend } from "../api";
+import { sendFeedback, sendMessage, streamMessage, wakeUpBackend } from "../api";
 import ChatMessage from "./ChatMessage";
 import TypingIndicator from "./TypingIndicator";
 import WelcomeScreen from "./WelcomeScreen";
@@ -39,35 +39,86 @@ export default function ChatInterface() {
 
     setError(null);
     const userMsg: Message = { role: "user", content: text, id: nextId() };
-    setMessages((prev) => [...prev, userMsg]);
+    const assistantId = nextId();
+    const history = [...messages, userMsg];
+
+    setMessages((prev) => [
+      ...prev,
+      userMsg,
+      { role: "assistant", content: "", id: assistantId, streaming: true },
+    ]);
     setInput("");
     setIsLoading(true);
 
-    try {
-      const history = [...messages, userMsg];
-      const data = await sendMessage(text, history);
+    const patch = (update: (msg: Message) => Message) =>
+      setMessages((prev) => prev.map((m) => (m.id === assistantId ? update(m) : m)));
 
-      const assistantMsg: Message = {
-        role: "assistant",
-        content: data.reply,
-        id: nextId(),
-      };
-      setMessages((prev) => [...prev, assistantMsg]);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Something went wrong.";
-      setError(msg);
-      const errorMsg: Message = {
-        role: "assistant",
-        content: msg.includes("Database unavailable")
-          ? `⚠️ ${msg}`
-          : `Sorry, I encountered an error: ${msg}`,
-        id: nextId(),
-      };
-      setMessages((prev) => [...prev, errorMsg]);
+    let received = "";
+
+    try {
+      // Try the streaming endpoint first; fall back to a blocking request once
+      // if the proxy does not deliver a stream.
+      await streamMessage(text, history, {
+        onMeta: (route, requestId) =>
+          patch((m) => ({ ...m, route, requestId: requestId ?? undefined })),
+        onSources: (sources) => patch((m) => ({ ...m, sources })),
+        onDelta: (delta) => {
+          received += delta;
+          patch((m) => ({ ...m, content: m.content + delta }));
+        },
+      });
+      if (!received) throw new Error("empty stream");
+      patch((m) => ({ ...m, streaming: false }));
+    } catch (streamErr) {
+      if (received) {
+        patch((m) => ({ ...m, streaming: false }));
+        return;
+      }
+      try {
+        const data = await sendMessage(text, history);
+        patch((m) => ({
+          ...m,
+          content: data.reply,
+          sources: data.sources,
+          route: data.route,
+          requestId: data.request_id ?? undefined,
+          streaming: false,
+        }));
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : "Something went wrong.";
+        setError(msg);
+        patch((m) => ({
+          ...m,
+          content: `Sorry, I encountered an error: ${msg}`,
+          streaming: false,
+          failed: true,
+        }));
+      }
     } finally {
       setIsLoading(false);
     }
   }, [input, isLoading, messages]);
+
+  const handleFeedback = useCallback(
+    (message: Message, rating: "up" | "down") => {
+      if (!message.requestId) return;
+      const index = messages.findIndex((m) => m.id === message.id);
+      const question =
+        [...messages.slice(0, index < 0 ? messages.length : index)]
+          .reverse()
+          .find((m) => m.role === "user")?.content ?? "";
+      sendFeedback({
+        request_id: message.requestId,
+        rating,
+        question,
+        answer: message.content,
+        route: message.route ?? "",
+      }).catch(() => {
+        /* feedback is best-effort and must never break the chat */
+      });
+    },
+    [messages],
+  );
 
   function handleNewChat() {
     setMessages([]);
@@ -141,9 +192,11 @@ export default function ChatInterface() {
           <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
             <div className="mx-auto max-w-3xl flex flex-col gap-5">
               {messages.map((msg) => (
-                <ChatMessage key={msg.id} message={msg} />
+                <ChatMessage key={msg.id} message={msg} onFeedback={handleFeedback} />
               ))}
-              {isLoading && <TypingIndicator />}
+              {isLoading && messages[messages.length - 1]?.content === "" && (
+                <TypingIndicator />
+              )}
               {error && !isLoading && (
                 <p className="text-center text-xs text-f1-red/70">
                   Connection issue. Check your backend.

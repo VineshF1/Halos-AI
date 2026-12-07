@@ -1,9 +1,8 @@
-import type { Message, ChatResponse } from "./types";
+import type { ChatResponse, Message, StreamEvent } from "./types";
 
 /**
- * Relative base URL so all fetch calls go through Vercel proxy.
+ * Relative base URL so all fetch calls go through the Vercel proxy.
  * Vercel rewrites /api/v1/* to https://halos-ai.onrender.com/api/v1/*
- * This avoids CORS issues and handles Render cold-start (~30s wake).
  */
 const BASE_URL = "/api/v1";
 
@@ -17,14 +16,10 @@ export class ApiError extends Error {
   }
 }
 
-/**
- * Wake up the Render backend by hitting the health endpoint.
- * The request goes through Vercel's proxy which holds the connection
- * open while Render cold-starts (~30s), then returns the response.
- */
+/** Wake the Render backend; the proxy holds the connection through a cold start. */
 export async function wakeUpBackend(): Promise<boolean> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 45000); // 45s for cold start
+  const timeout = setTimeout(() => controller.abort(), 45000);
   try {
     const resp = await fetch(`${BASE_URL}/health`, {
       method: "GET",
@@ -38,25 +33,104 @@ export async function wakeUpBackend(): Promise<boolean> {
   }
 }
 
+async function postChat(
+  path: string,
+  message: string,
+  history: Message[],
+  signal?: AbortSignal,
+): Promise<Response> {
+  const resp = await fetch(`${BASE_URL}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      message,
+      history: history.map(({ role, content }) => ({ role, content })),
+    }),
+    signal,
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => "Unknown error");
+    throw new ApiError(`Request failed (${resp.status}): ${text}`, resp.status);
+  }
+  return resp;
+}
+
+/** Non-streaming request. */
 export async function sendMessage(
   message: string,
   history: Message[],
   signal?: AbortSignal,
 ): Promise<ChatResponse> {
-  const resp = await fetch(`${BASE_URL}/chat`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, history }),
-    signal,
-  });
+  const resp = await postChat("/chat", message, history, signal);
+  return (await resp.json()) as ChatResponse;
+}
 
-  if (!resp.ok) {
-    const text = await resp.text().catch(() => "Unknown error");
-    throw new ApiError(
-      `Request failed (${resp.status}): ${text}`,
-      resp.status,
-    );
+type StreamHandlers = {
+  onMeta?: (route: string, requestId: string | null) => void;
+  onSources?: (event: Extract<StreamEvent, { type: "sources" }>["sources"]) => void;
+  onDelta?: (text: string) => void;
+};
+
+/**
+ * Consume the SSE endpoint. Each event is a single `data: {...}` line, and
+ * events are separated by a blank line.
+ */
+export async function streamMessage(
+  message: string,
+  history: Message[],
+  handlers: StreamHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const resp = await postChat("/chat/stream", message, history, signal);
+  if (!resp.body) {
+    throw new ApiError("Streaming not supported by this browser");
   }
 
-  return resp.json() as Promise<ChatResponse>;
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const chunks = buffer.split("\n\n");
+    buffer = chunks.pop() ?? "";
+
+    for (const chunk of chunks) {
+      const line = chunk.trim();
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") continue;
+
+      let event: StreamEvent;
+      try {
+        event = JSON.parse(payload) as StreamEvent;
+      } catch {
+        continue;
+      }
+
+      if (event.type === "meta") handlers.onMeta?.(event.route, event.request_id ?? null);
+      else if (event.type === "sources") handlers.onSources?.(event.sources);
+      else if (event.type === "delta") handlers.onDelta?.(event.text);
+    }
+  }
+}
+
+export async function sendFeedback(payload: {
+  request_id: string;
+  rating: "up" | "down";
+  question: string;
+  answer: string;
+  route: string;
+}): Promise<void> {
+  const resp = await fetch(`${BASE_URL}/feedback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    throw new ApiError(`Feedback failed (${resp.status})`, resp.status);
+  }
 }
