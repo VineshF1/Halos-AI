@@ -14,7 +14,6 @@ import re
 from typing import Any
 
 from fastapi import HTTPException
-from pydantic import field_validator
 
 log = logging.getLogger("sanitizer")
 
@@ -162,23 +161,3 @@ def check_injection(text: str) -> None:
             status_code=400,
             detail="Message rejected by security filter.",
         )
-
-
-def check_injection_bulk(
-    *texts: str, raise_on_first: bool = True
-) -> list[str | None]:
-    """
-    Check multiple texts for injection.
-    If raise_on_first=True, raises HTTPException on the first hit.
-    """
-    results = []
-    for text in texts:
-        r = detect_injection(text)
-        if r and raise_on_first:
-            log.warning("Prompt injection blocked: %s", r)
-            raise HTTPException(
-                status_code=400,
-                detail="Message rejected by security filter.",
-            )
-        results.append(r)
-    return results

@@ -3,9 +3,9 @@ sql_ingestion.py — Phase 2: FastF1 native API → PostgreSQL ingestion
 
 Pipeline:
   1. Get race schedule via FastF1 event schedule API
-  2. Load all race + qualifying sessions in parallel via ThreadPoolExecutor
+  2. Load all race, sprint and qualifying sessions in parallel via ThreadPoolExecutor
   3. Extract results from session.results DataFrame
-  4. Bulk-insert into races, race_results, qualifying_results tables
+  4. Bulk-insert into races, race_results, sprint_results, qualifying_results tables
 
 Usage:
     python sql_ingestion.py
@@ -23,7 +23,14 @@ from typing import Any
 import fastf1
 import pandas as pd
 import psycopg2
+from normalize import normalize_season, normalize_team
 from psycopg2.extras import execute_values
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from config import ADMIN_CONN_STR, FASTF1_CACHE_DIR, FASTF1_SEASON_DELAY
 
@@ -146,20 +153,43 @@ def bulk_insert_results(
 
 # ── FastF1 native session loading ───────────────────────────────────────────
 
+@retry(
+    stop=stop_after_attempt(4),
+    wait=wait_exponential(multiplier=2, min=3, max=25),
+    retry=retry_if_exception_type(Exception),
+    reraise=True,
+)
 def _load_session(season: int, round_no: int, session_type: str) -> pd.DataFrame | None:
+    """
+    Load one session's results.
+
+    Jolpica (the Ergast mirror FastF1 reads) rate-limits aggressively: without
+    backoff, concurrent loads return HTTP 429 and the session silently ends up
+    missing. Retrying is required for a season backfill to be complete.
+    """
     try:
         session = fastf1.get_session(season, round_no, session_type)
         session.load(laps=False, telemetry=False, weather=False, messages=False)
-        return session.results
+        results = session.results
+        if results is None or results.empty:
+            raise ValueError("session returned no results")
+        # A partially loaded session yields driver rows with every result column
+        # NaN. Writing those creates results that look present but answer nothing.
+        if "Position" in results.columns and results["Position"].isna().all():
+            raise ValueError("results loaded without positions")
+        return results
     except Exception as exc:
-        log.warning("  \u26a0 Failed to load %s %d R%d: %s", session_type, season, round_no, exc)
-        return None
+        log.warning("  \u26a0 %s %d R%d failed: %s", session_type, season, round_no, str(exc)[:120])
+        raise
 
 
-def extract_race_results(
-    season: int, round_no: int, race_id: int
+def extract_session_results(
+    season: int, round_no: int, race_id: int, session_type: str = "R"
 ) -> list[dict[str, Any]] | None:
-    df = _load_session(season, round_no, "R")
+    try:
+        df = _load_session(season, round_no, session_type)
+    except Exception:
+        return None
     if df is None or df.empty:
         return None
     rows: list[dict[str, Any]] = []
@@ -168,7 +198,7 @@ def extract_race_results(
             "race_id": race_id,
             "driver_code": str(r.get("Abbreviation", "")),
             "driver_full_name": str(r.get("FullName", "")),
-            "team_name": str(r.get("TeamName", "")),
+            "team_name": normalize_team(str(r.get("TeamName", ""))),
             "grid_position": _safe_int(r.get("GridPosition")),
             "finishing_position": _safe_int(r.get("Position")),
             "points": float(r.get("Points", 0) or 0),
@@ -182,7 +212,10 @@ def extract_race_results(
 def extract_qualifying_results(
     season: int, round_no: int, race_id: int
 ) -> list[dict[str, Any]] | None:
-    df = _load_session(season, round_no, "Q")
+    try:
+        df = _load_session(season, round_no, "Q")
+    except Exception:
+        return None
     if df is None or df.empty:
         return None
     rows: list[dict[str, Any]] = []
@@ -191,7 +224,7 @@ def extract_qualifying_results(
             "race_id": race_id,
             "driver_code": str(r.get("Abbreviation", "")),
             "driver_full_name": str(r.get("FullName", "")),
-            "team_name": str(r.get("TeamName", "")),
+            "team_name": normalize_team(str(r.get("TeamName", ""))),
             "position": _safe_int(r.get("Position")),
             "q1_seconds": timedelta_to_seconds(r.get("Q1")),
             "q2_seconds": timedelta_to_seconds(r.get("Q2")),
@@ -203,7 +236,12 @@ def extract_qualifying_results(
 # ── Season processing ───────────────────────────────────────────────────────
 
 def process_season(season: int) -> dict[str, int]:
-    counts: dict[str, int] = {"races": 0, "race_results": 0, "qualifying_results": 0}
+    counts: dict[str, int] = {
+        "races": 0,
+        "race_results": 0,
+        "sprint_results": 0,
+        "qualifying_results": 0,
+    }
     log.info("\u2500" * 50)
     log.info("Processing season %d", season)
 
@@ -219,6 +257,7 @@ def process_season(season: int) -> dict[str, int]:
         race_events = schedule
 
     races_rows: list[dict[str, Any]] = []
+    sprint_rounds: set[int] = set()
     for _, ev in race_events.iterrows():
         try:
             round_no = int(ev["RoundNumber"])
@@ -233,6 +272,8 @@ def process_season(season: int) -> dict[str, int]:
                 "circuit": circuit,
                 "date": date_str,
             })
+            if "sprint" in str(ev.get("EventFormat", "")).lower():
+                sprint_rounds.add(round_no)
         except (ValueError, KeyError) as exc:
             log.warning("  \u26a0 Skipping event row: %s", exc)
 
@@ -243,8 +284,9 @@ def process_season(season: int) -> dict[str, int]:
     races_map = upsert_races(races_rows)
     counts["races"] = len(races_map)
 
-    # ── 2. Parallel: load all race + quali sessions ──────────────────────
+    # ── 2. Parallel: load all race + sprint + quali sessions ─────────────
     race_tasks: list[tuple[int, int, int]] = []
+    sprint_tasks: list[tuple[int, int, int]] = []
     quali_tasks: list[tuple[int, int, int]] = []
     for row in races_rows:
         round_no = row["round"]
@@ -252,27 +294,42 @@ def process_season(season: int) -> dict[str, int]:
         if race_id is None:
             continue
         race_tasks.append((season, round_no, race_id))
+        if round_no in sprint_rounds:
+            sprint_tasks.append((season, round_no, race_id))
         quali_tasks.append((season, round_no, race_id))
 
     def load_race(t: tuple[int, int, int]) -> list[dict[str, Any]] | None:
         s, r, rid = t
-        return extract_race_results(s, r, rid)
+        return extract_session_results(s, r, rid, "R")
+
+    def load_sprint(t: tuple[int, int, int]) -> list[dict[str, Any]] | None:
+        s, r, rid = t
+        return extract_session_results(s, r, rid, "S")
 
     def load_quali(t: tuple[int, int, int]) -> list[dict[str, Any]] | None:
         s, r, rid = t
         return extract_qualifying_results(s, r, rid)
 
     all_results: list[list[dict[str, Any]]] = []
+    all_sprints: list[list[dict[str, Any]]] = []
     all_qualis: list[list[dict[str, Any]]] = []
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    # Concurrency is deliberately low: FastF1 reads from Jolpica, which returns
+    # HTTP 429 when hit with 8 parallel request streams.
+    with ThreadPoolExecutor(max_workers=2) as pool:
         race_futs = {pool.submit(load_race, t): t for t in race_tasks}
+        sprint_futs = {pool.submit(load_sprint, t): t for t in sprint_tasks}
         quali_futs = {pool.submit(load_quali, t): t for t in quali_tasks}
 
         for fut in as_completed(race_futs):
             result = fut.result()
             if result:
                 all_results.append(result)
+
+        for fut in as_completed(sprint_futs):
+            result = fut.result()
+            if result:
+                all_sprints.append(result)
 
         for fut in as_completed(quali_futs):
             result = fut.result()
@@ -294,6 +351,20 @@ def process_season(season: int) -> dict[str, int]:
                 ],
             )
 
+    if all_sprints:
+        flat_sprints = [row for batch in all_sprints for row in batch]
+        if flat_sprints:
+            counts["sprint_results"] = bulk_insert_results(
+                table="sprint_results",
+                rows=flat_sprints,
+                conflict_cols=["race_id", "driver_code"],
+                insert_cols=[
+                    "race_id", "driver_code", "driver_full_name", "team_name",
+                    "grid_position", "finishing_position", "points", "laps",
+                    "status", "race_time_seconds",
+                ],
+            )
+
     if all_qualis:
         flat_qualis = [row for batch in all_qualis for row in batch]
         if flat_qualis:
@@ -307,11 +378,14 @@ def process_season(season: int) -> dict[str, int]:
                 ],
             )
 
+    normalize_season(season)
+
     log.info(
-        "  Season %d done \u2014 races=%d, race_results=%d, qualifying=%d",
+        "  Season %d done \u2014 races=%d, race_results=%d, sprint_results=%d, qualifying=%d",
         season,
         counts["races"],
         counts["race_results"],
+        counts["sprint_results"],
         counts["qualifying_results"],
     )
     return counts
@@ -336,7 +410,12 @@ def main() -> None:
     args = parse_args()
     seasons = get_seasons_to_process(args.seasons)
 
-    total_counts: dict[str, int] = {"races": 0, "race_results": 0, "qualifying_results": 0}
+    total_counts: dict[str, int] = {
+        "races": 0,
+        "race_results": 0,
+        "sprint_results": 0,
+        "qualifying_results": 0,
+    }
 
     for season in seasons:
         counts = process_season(season)

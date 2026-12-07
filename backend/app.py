@@ -1,291 +1,383 @@
 """
-app.py — FastAPI backend for Halos F1 AI Chatbot
+app.py — FastAPI backend for Halos AI.
 
 Endpoints:
-  POST /api/v1/chat   — hybrid RAG (Wikipedia trivia) + Text-to-SQL (statistics)
-  GET  /api/v1/health — health check (used by wake-up toggle)
+  POST /api/v1/chat         hybrid RAG (trivia) or Text-to-SQL (statistics)
+  POST /api/v1/chat/stream  same, streamed as Server-Sent Events
+  POST /api/v1/feedback     per-answer thumbs up/down, stored for evaluation
+  GET  /api/v1/health       health check (used by the frontend wake toggle)
+  GET  /metrics             Prometheus text exposition
 
-Security features:
-  - Input validation via Pydantic field validators  (sanitizer.py)
-  - Prompt injection detection                     (sanitizer.py)
-  - Rate limiting (in-memory sliding window)       (rate_limiter.py)
-  - Hallucination prevention via strict grounding  (rag_pipeline.py)
-  - Read-only DB user + SQL validation             (app.py)
+Cross-cutting concerns live in dedicated modules:
+  sanitizer.py      input validation and prompt-injection detection
+  rate_limiter.py   per-IP sliding window
+  observability.py  request traces, structured logs, metrics
+  llm_client.py     timeouts, retries, fallback model, circuit breakers
 """
+
+from __future__ import annotations
 
 import json
 import logging
 import os
 import re
 import sys
-from typing import Any
+import time
+from contextlib import asynccontextmanager
+from typing import Any, Iterator
 
-# Ensure backend/ is on the path so local imports (config, rag_pipeline, etc.) resolve
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import psycopg2
-import psycopg2.extras
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from openai import OpenAI
-from pydantic import BaseModel, field_validator
+from fastapi.responses import PlainTextResponse, StreamingResponse
+from pydantic import BaseModel, Field, field_validator
 
-from config import (
-    ADMIN_CONN_STR,
-    NVIDIA_API_KEY,
-    NVIDIA_BASE_URL,
-    NVIDIA_EMBEDDING_MODEL,
-    LLM_MODEL,
-    LLM_MAX_TOKENS_RESPONSE,
-    READONLY_CONN_STR,
-    SQL_QUERY_TIMEOUT_SECONDS,
-)
-from rag_pipeline import rag_answer
+from config import LLM_MODEL, NVIDIA_EMBEDDING_MODEL, RERANK_ENABLED
+from db import close_pools, connection, warm_pools
+from observability import METRICS, ObservabilityMiddleware, current_trace
+from rag_pipeline import rag_answer, rag_answer_stream, rewrite_query
 from rate_limiter import RateLimitMiddleware
 from sanitizer import (
     check_injection,
-    check_injection_bulk,
     sanitize_text,
     validate_history,
     validate_metadata_filter,
     validate_message,
 )
+from sql_pipeline import OFF_TOPIC_ANSWER, SQLAnswer, answer_question
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-log = logging.getLogger("halos_api")
+log = logging.getLogger("halos.api")
 
-app = FastAPI(title="Halos F1 AI")
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    warm_pools()
+    yield
+    close_pools()
 
-# ── CORS: allow Vercel frontend and local dev ──────────────────────────────
-_CORS_ORIGINS = os.getenv(
-    "CORS_ORIGINS",
-    "http://localhost:5173,https://halos-ai.vercel.app",
-).split(",")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_CORS_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-# ── Rate limiting middleware (per-IP sliding window) ───────────────────────
+app = FastAPI(title="Halos F1 AI", version="2.0.0", lifespan=lifespan)
+
+_CORS_ORIGINS = [o.strip() for o in os.getenv(
+    "CORS_ORIGINS", "http://localhost:5173,https://halos-ai.vercel.app"
+).split(",") if o.strip()]
+
+# Middleware runs outermost-first in reverse registration order, so the
+# observability layer is added last to time the whole request.
+app.add_middleware(CORSMiddleware, allow_origins=_CORS_ORIGINS,
+                   allow_methods=["*"], allow_headers=["*"])
 app.add_middleware(RateLimitMiddleware)
-
-# ── Unified Nvidia client (embeddings + LLM) ───────────────────────────────
-_nv_client = OpenAI(api_key=NVIDIA_API_KEY, base_url=NVIDIA_BASE_URL)
+app.add_middleware(ObservabilityMiddleware)
 
 
-# ── Schema with Pydantic validators ────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════════════════
+# Schemas
+# ═══════════════════════════════════════════════════════════════════════════
+
+class HistoryItem(BaseModel):
+    role: str
+    content: str
+
 
 class ChatRequest(BaseModel):
     message: str
-    history: list[dict[str, str]] = []
+    history: list[HistoryItem] = Field(default_factory=list)
     metadata_filter: dict[str, Any] | None = None
 
-    # ── Field validators ──────────────────────────────────────────────
     _validate_message = field_validator("message")(validate_message)
-    _validate_history = field_validator("history")(validate_history)
+
+    @field_validator("history", mode="before")
+    @classmethod
+    def _to_dicts(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        items = [item.model_dump() if isinstance(item, HistoryItem) else item for item in value]
+        return validate_history(items)
+
     _validate_meta = field_validator("metadata_filter")(validate_metadata_filter)
+
+
+class Source(BaseModel):
+    n: int
+    id: int
+    url: str
+    chunk_index: int
+    score: float
 
 
 class ChatResponse(BaseModel):
     reply: str
+    route: str
+    sources: list[Source] = Field(default_factory=list)
+    request_id: str | None = None
+    latency_ms: float = 0.0
+    refused: bool = False
 
 
-# ── Query classifier ──────────────────────────────────────────────────────
+class FeedbackRequest(BaseModel):
+    request_id: str
+    rating: str
+    question: str = ""
+    answer: str = ""
+    route: str = ""
+
+    @field_validator("rating")
+    @classmethod
+    def _rating_allowed(cls, value: str) -> str:
+        if value not in ("up", "down"):
+            raise ValueError("rating must be 'up' or 'down'")
+        return value
+
+    @field_validator("question", "answer")
+    @classmethod
+    def _limit_length(cls, value: str) -> str:
+        return sanitize_text(value)[:2000]
+
+    @field_validator("request_id")
+    @classmethod
+    def _request_id_format(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+            raise ValueError("invalid request_id")
+        return value
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Query router
+# ═══════════════════════════════════════════════════════════════════════════
 
 _STATS_PATTERN = re.compile(
-    r"\b(win|won|winner|champion|championship|point|pole|podium|finish|fastest lap"
-    r"|dnf|retire|crash|grid|qualif|season|standings|constructor|driver.*title"
-    r"|race.*result|grand prix|monaco|bahrain|silverstone|spa|monza|suzuka"
-    r"|record|consecutive|streak|hat trick|grand slam"
-    r"|time\s+champion|world\s+champion|title|standings)\b",
+    r"\b(win|wins|won|winner|champion|championship|championships|point|points|pole|poles"
+    r"|podium|podiums|finish|finished|fastest lap|dnf|retire|retired|crash|grid|qualif\w*"
+    r"|season|standings|constructor|constructors|driver.{0,3}s title|race.{0,3}s result"
+    r"|grand prix|record|records|consecutive|streak|hat trick|grand slam|how many)\b",
     re.IGNORECASE,
 )
+_YEAR_PATTERN = re.compile(r"\b(19|20)\d{2}\b")
+_STATS_ONLY_CIRCUITS = re.compile(
+    r"\b(monaco|bahrain|silverstone|spa|monza|suzuka|jeddah|qatar|abu dhabi|imola"
+    r"|barcelona|zandvoort|singapore|austin|cota|mexico|brazil|interlagos|vegas)\b",
+    re.IGNORECASE,
+)
+_NARRATIVE_HINTS = re.compile(
+    r"\b(tell me about|explain|why|history of|describe|meaning|biography)\b",
+    re.IGNORECASE,
+)
+_STRONG_STATS = re.compile(
+    r"\b(p\d{1,2}|standings?|championships?|champions?|points?|wins?|won|winner"
+    r"|poles?|podiums?|constructors?)\b",
+    re.IGNORECASE,
+)
+_WEAK_TRIVIA = re.compile(r"\b(who is|who was)\b", re.IGNORECASE)
 
-_CHAMPIONSHIP_PATTERN = re.compile(
-    r"(time\s+champion|world\s+champion|championship|title|standings|leader)",
-    re.IGNORECASE,
-)
 
 def classify_query(text: str) -> str:
-    stats_matches = _STATS_PATTERN.findall(text)
-    is_championship = bool(_CHAMPIONSHIP_PATTERN.search(text))
-    score = len(stats_matches)
-    if is_championship:
+    """
+    Route to the statistics (SQL) or trivia (RAG) pipeline.
+
+    Trivia cues win first: "tell me about the 2024 season" is a narrative
+    question even though it contains a year and the word "season".
+    """
+    if _NARRATIVE_HINTS.search(text):
+        return "trivia"
+    if _STRONG_STATS.search(text):
+        return "stats"
+    if _WEAK_TRIVIA.search(text):
+        return "trivia"
+    score = len(_STATS_PATTERN.findall(text))
+    if _YEAR_PATTERN.search(text):
         score += 1
-    year_match = re.search(r"\b(19|20)\d{2}\b", text)
-    if year_match:
+    if _STATS_ONLY_CIRCUITS.search(text):
         score += 1
     return "stats" if score >= 1 else "trivia"
 
 
-# ── RAG search (delegates to rag_pipeline) ─────────────────────────────────
+# ═══════════════════════════════════════════════════════════════════════════
+# Pipeline execution
+# ═══════════════════════════════════════════════════════════════════════════
 
-def embed_text(text: str) -> list[float]:
-    resp = _nv_client.embeddings.create(
-        model=NVIDIA_EMBEDDING_MODEL,
-        input=text,
-        extra_body={"input_type": "query"},
-    )
-    return resp.data[0].embedding
+def _history_pairs(req: ChatRequest) -> list[dict[str, str]]:
+    return [{"role": item.role, "content": item.content} for item in req.history]
 
 
-# ── SQL agent integration ─────────────────────────────────────────────────
-
-_DESTRUCTIVE_PATTERN = re.compile(
-    r"\b(DROP|DELETE|INSERT|UPDATE|ALTER|TRUNCATE|CREATE|REPLACE"
-    r"|GRANT|REVOKE|EXECUTE|CALL|MERGE|LOAD)\b", re.IGNORECASE)
-
-_SQL_SYSTEM = (
-    "You generate PostgreSQL SELECT queries for an F1 database.\n"
-    "Rules:\n"
-    "- Output ONLY the SQL. No explanations, no markdown.\n"
-    "- Use season (NOT year) for the year column.\n"
-    "- Use ILIKE for fuzzy matching on race_name, driver_full_name, team_name.\n"
-    "- finishing_position=1 = winner.\n"
-    "- driver_code is 3-letter (VER, HAM, LEC).\n"
-    "- If not about F1 stats, output: -- NOT_F1\n\n"
-    "Tables:\n"
-    "  races: race_id, season, round, race_name, circuit, date\n"
-    "  race_results: result_id, race_id, driver_code, driver_full_name, team_name, "
-    "grid_position, finishing_position, points, laps, status, race_time_seconds\n"
-    "  qualifying_results: qualifying_id, race_id, driver_code, driver_full_name, "
-    "team_name, position, q1_seconds, q2_seconds, q3_seconds\n\n"
-    "Join pattern: races r JOIN race_results rr ON r.race_id = rr.race_id\n\n"
-    "Examples:\n"
-    "-- Who won the 2025 Monaco GP?\n"
-    "SELECT rr.driver_full_name, rr.team_name FROM races r JOIN race_results rr ON r.race_id = rr.race_id WHERE r.season = 2025 AND r.race_name ILIKE '%monaco%' AND rr.finishing_position = 1;\n"
-    "-- How many wins does Verstappen have?\n"
-    "SELECT COUNT(*) FROM races r JOIN race_results rr ON r.race_id = rr.race_id WHERE rr.driver_code = 'VER' AND rr.finishing_position = 1;\n"
-    "-- 2024 constructor standings\n"
-    "SELECT rr.team_name, SUM(rr.points) FROM races r JOIN race_results rr ON r.race_id = rr.race_id WHERE r.season = 2024 GROUP BY rr.team_name ORDER BY SUM(rr.points) DESC;"
+_FOLLOW_UP = re.compile(
+    r"^\s*(then|and|so|also|what about|how about|where is|where's|where does)\b",
+    re.IGNORECASE,
 )
 
-def _validate_sql(sql: str) -> str | None:
-    s = sql.strip().rstrip(";").strip()
-    if not s:
-        return "Empty SQL."
-    if s.startswith("-- NOT_F1"):
-        return None  # Not an F1 question — handled gracefully in sql_answer
-    if not re.match(r"^\s*(SELECT|WITH)\s", s, re.IGNORECASE):
-        return "Only SELECT permitted."
-    if _DESTRUCTIVE_PATTERN.search(s):
-        return "Destructive SQL not allowed."
-    return None
 
-def sql_answer(question: str) -> str:
-    # Generate SQL
-    resp = _nv_client.chat.completions.create(
-        model=LLM_MODEL,
-        messages=[
-            {"role": "system", "content": _SQL_SYSTEM},
-            {"role": "user", "content": question},
-        ],
-        temperature=0,
-        max_tokens=500,
+def _contextual_message(req: ChatRequest) -> str:
+    """Attach the previous question to a terse follow-up so it can be resolved."""
+    pairs = [(item.role, item.content) for item in req.history]
+    if pairs and pairs[-1] == ("user", req.message):
+        pairs = pairs[:-1]
+    previous = [content for role, content in pairs if role == "user"]
+    if not previous:
+        return req.message
+    if not (len(req.message.split()) <= 6 or _FOLLOW_UP.search(req.message)):
+        return req.message
+    resolved = rewrite_query(req.message, _history_pairs(req))
+    return resolved.strip() or req.message
+
+
+def _elapsed_ms(trace) -> float:
+    """Elapsed time so far; the middleware sets total_ms only after the response."""
+    return round((time.perf_counter() - trace.started) * 1000, 2) if trace else 0.0
+
+
+def _run(req: ChatRequest) -> ChatResponse:
+    check_injection(req.message)
+    for item in req.history:
+        check_injection(item.content)
+
+    trace = current_trace()
+    message = _contextual_message(req)
+    route = classify_query(message)
+    if trace is not None:
+        trace.route_decision = route
+
+    if route == "stats":
+        sql_result: SQLAnswer = answer_question(message)
+        if sql_result.off_topic or sql_result.error or not sql_result.answer:
+            log.info("SQL path unusable (%s) — not asking Wikipedia for numbers", sql_result.error or "off-topic")
+            reply = (
+                OFF_TOPIC_ANSWER
+                if sql_result.off_topic
+                else "I couldn't answer that from the results data. "
+                "Try naming the season, race or driver."
+            )
+            return ChatResponse(
+                reply=reply,
+                route="stats",
+                request_id=trace.request_id if trace else None,
+                latency_ms=_elapsed_ms(trace),
+                refused=sql_result.off_topic,
+            )
+        return ChatResponse(
+            reply=sql_result.answer,
+            route="stats",
+            request_id=trace.request_id if trace else None,
+            latency_ms=_elapsed_ms(trace),
+        )
+
+    result = rag_answer(req.message, _history_pairs(req), req.metadata_filter)
+    return ChatResponse(
+        reply=result.answer,
+        route=route,
+        sources=[Source(**s) for s in result.sources],
+        request_id=trace.request_id if trace else None,
+        latency_ms=_elapsed_ms(trace),
+        refused=result.refused,
     )
-    sql = resp.choices[0].message.content.strip()
-    m = re.search(r"```(?:sql)?\s*\n?(.*?)```", sql, re.DOTALL | re.IGNORECASE)
-    if m:
-        sql = m.group(1).strip()
-    sql = sql.strip("` \n\t\r")
-
-    # Graceful handling of non-F1 questions
-    if sql.startswith("-- NOT_F1") or "NOT_F1" in sql:
-        return "I'm an F1 assistant and can only answer Formula 1 statistics questions."
-
-    err = _validate_sql(sql)
-    if err:
-        return f"Could not generate a valid query: {err}"
-
-    # Execute
-    conn = psycopg2.connect(READONLY_CONN_STR)
-    try:
-        cur = conn.cursor()
-        cur.execute(f"SET statement_timeout = '{SQL_QUERY_TIMEOUT_SECONDS * 1000}'")
-        cur.execute(sql)
-        cols = [desc[0] for desc in cur.description] if cur.description else []
-        rows = cur.fetchall()
-        results = [dict(zip(cols, r)) for r in rows]
-    except Exception as exc:
-        return f"Query error: {exc}"
-    finally:
-        cur.close()
-        conn.close()
-
-    # Format answer
-    resp2 = _nv_client.chat.completions.create(
-        model=LLM_MODEL,
-        messages=[
-            {"role": "system", "content": "You are an F1 statistician. Answer concisely from the data. Do NOT use your own knowledge."},
-            {"role": "user", "content": f"Question: {question}\nSQL: {sql}\nResults: {json.dumps(results, default=str)}"},
-        ],
-        temperature=0.3,
-        max_tokens=LLM_MAX_TOKENS_RESPONSE,
-    )
-    content = resp2.choices[0].message.content
-    return content.strip() if content else "No results found."
 
 
-# ── Chat endpoint ─────────────────────────────────────────────────────────
+def _sse(event: dict[str, Any]) -> str:
+    return f"data: {json.dumps(event, default=str)}\n\n"
+
+
+def _stream(req: ChatRequest) -> Iterator[str]:
+    check_injection(req.message)
+    for item in req.history:
+        check_injection(item.content)
+
+    trace = current_trace()
+    message = _contextual_message(req)
+    route = classify_query(message)
+    if trace is not None:
+        trace.route_decision = route
+
+    yield _sse({"type": "meta", "route": route, "request_id": trace.request_id if trace else None})
+
+    if route == "stats":
+        result = answer_question(message)
+        if result.off_topic or result.error or not result.answer:
+            reply = (
+                OFF_TOPIC_ANSWER
+                if result.off_topic
+                else "I couldn't answer that from the results data. "
+                "Try naming the season, race or driver."
+            )
+            yield _sse({"type": "delta", "text": reply})
+            yield _sse({"type": "done"})
+            return
+        yield _sse({"type": "delta", "text": result.answer})
+    else:
+        for event in rag_answer_stream(req.message, _history_pairs(req), req.metadata_filter):
+            yield _sse(event)
+
+    yield _sse({"type": "done"})
+
 
 @app.post("/api/v1/chat", response_model=ChatResponse)
 def chat(req: ChatRequest) -> ChatResponse:
     try:
-        # ── Security: prompt-injection check on message + history ──
-        check_injection(req.message)
-        for h in req.history:
-            check_injection(h.get("content", ""))
-
-        query_type = classify_query(req.message)
-        log.info("Query type=%s | message=%s", query_type, req.message[:80])
-
-        if query_type == "stats":
-            reply = sql_answer(req.message)
-            # If SQL returned nothing useful, fall back to RAG
-            if not reply or "no results" in reply.lower() or "no data" in reply.lower():
-                log.info("SQL returned empty, falling back to RAG")
-                reply = rag_answer(req.message, req.history, req.metadata_filter)
-        else:
-            # Upgraded RAG pipeline with hybrid search, reranking, etc.
-            reply = rag_answer(req.message, req.history, req.metadata_filter)
-
-        return ChatResponse(reply=reply)
+        return _run(req)
     except HTTPException:
-        raise  # Re-raise validation errors as-is
-    except Exception as exc:
+        raise
+    except Exception as exc:  # noqa: BLE001
         log.error("Chat error: %s", exc, exc_info=True)
-        err_str = str(exc).lower()
-        if any(kw in err_str for kw in ["could not translate host", "connection refused", "could not connect", "name or service not known"]):
-            detail = "Database unavailable — Neon may be paused. Visit console.neon.tech to unpause, then refresh."
-        else:
-            detail = str(exc)
-        raise HTTPException(status_code=500, detail=detail)
+        trace = current_trace()
+        if trace is not None:
+            trace.errors.append(type(exc).__name__)
+        raise HTTPException(status_code=500, detail="The assistant failed to answer. Please retry.")
 
 
-# ── Health ────────────────────────────────────────────────────────────────
+@app.post("/api/v1/chat/stream")
+def chat_stream(req: ChatRequest) -> StreamingResponse:
+    return StreamingResponse(
+        _stream(req),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+    )
+
+
+@app.post("/api/v1/feedback")
+def feedback(req: FeedbackRequest) -> dict[str, str]:
+    try:
+        with connection() as cur:
+            cur.execute(
+                "INSERT INTO answer_feedback (request_id, rating, question, answer, route) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (req.request_id, req.rating, req.question, req.answer, req.route),
+            )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Feedback not stored: %s", exc)
+        raise HTTPException(status_code=503, detail="Feedback storage unavailable") from exc
+    METRICS.inc("halos_feedback_total", {"rating": req.rating}, help_text="User feedback ratings")
+    return {"status": "recorded"}
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Health and metrics
+# ═══════════════════════════════════════════════════════════════════════════
 
 @app.get("/")
-def root():
+def root() -> dict[str, str]:
     return {"service": "Halos F1 AI", "status": "running"}
 
+
 @app.get("/api/v1/health")
-def health():
-    return {"status": "ok"}
-
-# Legacy /api/ routes for backward compatibility during transition
-@app.get("/api/health")
-def health_legacy():
-    return {"status": "ok"}
-
-@app.post("/api/chat")
-def chat_legacy(req: ChatRequest) -> ChatResponse:
-    return chat(req)
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "llm_model": LLM_MODEL,
+        "embedding_model": NVIDIA_EMBEDDING_MODEL,
+        "rerank_enabled": RERANK_ENABLED,
+    }
 
 
-# ── Main ──────────────────────────────────────────────────────────────────
+@app.get("/health")
+def health_alias() -> dict[str, Any]:
+    """Alias for uptime monitors configured against the original path."""
+    return health()
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+def metrics() -> str:
+    return METRICS.render()
+
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=True)

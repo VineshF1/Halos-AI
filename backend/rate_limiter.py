@@ -13,10 +13,9 @@ import logging
 import os
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 log = logging.getLogger("rate_limiter")
@@ -27,6 +26,9 @@ _RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", "30"))
 _RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW", "60"))
 _RATE_LIMIT_BYPASS = os.getenv("RATE_LIMIT_BYPASS", "").split(",")
 _RATE_LIMIT_ENABLED = os.getenv("RATE_LIMIT_ENABLED", "true").lower() == "true"
+
+# Health checks and metric scrapes must not consume a user's request budget.
+_EXEMPT_PATHS = {"/api/v1/health", "/metrics"}
 
 
 # ── Sliding-window tracker ──────────────────────────────────────────────────
@@ -77,14 +79,6 @@ class SlidingWindowTracker:
         return bucket[0] + self.window_seconds if bucket else 0.0
 
 
-# ── Singleton tracker (shared across workers — resets on restart) ──────────
-
-_tracker = SlidingWindowTracker(
-    max_requests=_RATE_LIMIT_REQUESTS,
-    window_seconds=_RATE_LIMIT_WINDOW,
-)
-
-
 # ── FastAPI middleware ─────────────────────────────────────────────────────
 
 class RateLimitMiddleware:
@@ -113,6 +107,10 @@ class RateLimitMiddleware:
             return
 
         if not _RATE_LIMIT_ENABLED:
+            await self.app(scope, receive, send)
+            return
+
+        if scope.get("path") in _EXEMPT_PATHS:
             await self.app(scope, receive, send)
             return
 

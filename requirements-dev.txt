@@ -1,0 +1,4 @@
+# Test and quality tooling (not required to run the service)
+-r requirements.txt
+pytest>=8.0
+ruff>=0.6
