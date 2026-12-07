@@ -6,4 +6,8 @@ node_modules/
 fastf1_cache/
 frontend/dist/
 frontend/tsconfig.tsbuildinfo
+.pytest_cache/
+.ruff_cache/
+.hermes/
+backend/eval/results.json
 *.log
