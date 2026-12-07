@@ -2,7 +2,7 @@ import type { ChatResponse, Message, StreamEvent } from "./types";
 
 /**
  * Relative base URL so all fetch calls go through the Vercel proxy.
- * Vercel rewrites /api/v1/* to https://halos-ai.onrender.com/api/v1/*
+ * `frontend/vercel.json` rewrites /api/v1/* to the Render backend.
  */
 const BASE_URL = "/api/v1";
 
