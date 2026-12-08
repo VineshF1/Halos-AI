@@ -90,6 +90,24 @@ export async function streamMessage(
   const decoder = new TextDecoder();
   let buffer = "";
 
+  const handleEvent = (chunk: string) => {
+    const line = chunk.trim();
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") return;
+
+    let event: StreamEvent;
+    try {
+      event = JSON.parse(payload) as StreamEvent;
+    } catch {
+      return;
+    }
+
+    if (event.type === "meta") handlers.onMeta?.(event.route, event.request_id ?? null);
+    else if (event.type === "sources") handlers.onSources?.(event.sources);
+    else if (event.type === "delta") handlers.onDelta?.(event.text);
+  };
+
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -98,24 +116,11 @@ export async function streamMessage(
     const chunks = buffer.split("\n\n");
     buffer = chunks.pop() ?? "";
 
-    for (const chunk of chunks) {
-      const line = chunk.trim();
-      if (!line.startsWith("data:")) continue;
-      const payload = line.slice(5).trim();
-      if (!payload || payload === "[DONE]") continue;
-
-      let event: StreamEvent;
-      try {
-        event = JSON.parse(payload) as StreamEvent;
-      } catch {
-        continue;
-      }
-
-      if (event.type === "meta") handlers.onMeta?.(event.route, event.request_id ?? null);
-      else if (event.type === "sources") handlers.onSources?.(event.sources);
-      else if (event.type === "delta") handlers.onDelta?.(event.text);
-    }
+    for (const chunk of chunks) handleEvent(chunk);
   }
+
+  // Flush an event that arrived without the trailing blank line.
+  if (buffer.trim()) handleEvent(buffer);
 }
 
 export async function sendFeedback(payload: {
