@@ -40,7 +40,8 @@ export default function ChatInterface() {
     setError(null);
     const userMsg: Message = { role: "user", content: text, id: nextId() };
     const assistantId = nextId();
-    const history = [...messages, userMsg];
+    // Only completed turns go to the server; the new question is `message`.
+    const history = messages.filter((m) => m.content.trim() !== "");
 
     setMessages((prev) => [
       ...prev,
@@ -199,7 +200,7 @@ export default function ChatInterface() {
               )}
               {error && !isLoading && (
                 <p className="text-center text-xs text-f1-red/70">
-                  Connection issue. Check your backend.
+                  {error.length > 180 ? `${error.slice(0, 180)}…` : error}
                 </p>
               )}
               <div ref={bottomRef} />
