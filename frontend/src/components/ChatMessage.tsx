@@ -19,6 +19,8 @@ function sourceTitle(source: Source): string {
 export default function ChatMessage({ message, onFeedback }: Props) {
   const [rated, setRated] = useState<"up" | "down" | null>(null);
   const isUser = message.role === "user";
+  // The typing indicator covers the empty placeholder; don't also draw a bubble.
+  if (message.streaming && !message.content) return null;
   const showFooter =
     !isUser &&
     !message.streaming &&
