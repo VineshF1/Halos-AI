@@ -96,9 +96,30 @@ class RagAnswer:
 _REWRITE_SYSTEM = (
     "You rewrite the latest user question into a single self-contained search query "
     "for an F1 knowledge base, resolving pronouns from the conversation history. "
-    "Output ONLY the rewritten query, no quotes or commentary. If the question is "
-    "not about Formula 1, output the original question unchanged."
+    "Output ONLY the rewritten query, no quotes or commentary. Never invent, "
+    "translate or respell a name or entity: copy it exactly from the conversation. "
+    "If the question is already self-contained, return it unchanged. If the question "
+    "is not about Formula 1, output the original question unchanged."
 )
+
+# Words that carry no searchable entity. A rewrite that drops every other word
+# from the question has replaced the question instead of resolving it.
+_REWRITE_STOPWORDS = frozenset(
+    "a an the is was are were be been being do does did has have had i you he she it "
+    "we they me him her them us my your his its our their this that these those "
+    "who whom whose what when where which why how and or but if then than of in on "
+    "at for to from with about into over under again further once here there all any "
+    "both each few more most other some such no nor not only own same so too very "
+    "can will just should now tell explain give list show".split()
+)
+
+
+def _rewrite_content_words(text: str) -> set[str]:
+    return {
+        word
+        for word in re.findall(r"[a-z0-9']+", (text or "").lower())
+        if word not in _REWRITE_STOPWORDS
+    }
 
 
 def rewrite_query(question: str, history: list[dict[str, str]] | None = None) -> str:
@@ -117,7 +138,13 @@ def rewrite_query(question: str, history: list[dict[str, str]] | None = None) ->
         return question
 
     rewritten = (result.content or "").strip().strip('"').strip()
-    return rewritten or question
+    if not rewritten:
+        return question
+    original_words = _rewrite_content_words(question)
+    if original_words and not (original_words & _rewrite_content_words(rewritten)):
+        log.info("Rewrite dropped every query term (%r) — using original", rewritten[:80])
+        return question
+    return rewritten
 
 
 # ═══════════════════════════════════════════════════════════════════════════

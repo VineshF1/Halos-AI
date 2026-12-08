@@ -165,7 +165,8 @@ _NARRATIVE_HINTS = re.compile(
 )
 _STRONG_STATS = re.compile(
     r"\b(p\d{1,2}|standings?|championships?|champions?|points?|wins?|won|winner"
-    r"|poles?|podiums?|constructors?)\b",
+    r"|poles?|podiums?|constructors?|drove for|drove in|raced for|driver line-?up"
+    r"|line-?up)\b",
     re.IGNORECASE,
 )
 _WEAK_TRIVIA = re.compile(r"\b(who is|who was)\b", re.IGNORECASE)
@@ -197,13 +198,85 @@ def classify_query(text: str) -> str:
 # ═══════════════════════════════════════════════════════════════════════════
 
 def _history_pairs(req: ChatRequest) -> list[dict[str, str]]:
-    return [{"role": item.role, "content": item.content} for item in req.history]
+    """History for rewriting, with the current message removed.
+
+    The frontend appends the outgoing question to the history it sends, so the
+    same text arrives twice; keeping both makes the rewriter treat the question
+    as its own context.
+    """
+    pairs = [{"role": item.role, "content": item.content} for item in req.history]
+    while (
+        pairs
+        and pairs[-1]["role"] == "user"
+        and pairs[-1]["content"].strip() == req.message.strip()
+    ):
+        pairs.pop()
+    return pairs
 
 
 _FOLLOW_UP = re.compile(
     r"^\s*(then|and|so|also|what about|how about|where is|where's|where does)\b",
     re.IGNORECASE,
 )
+_STAT_CUE = re.compile(
+    r"\b(constructors?|drivers?.{0,3}championship|standings?)\b", re.IGNORECASE
+)
+_META_FOLLOW_UP = re.compile(r"\bi\s+(asked|meant|was asking)\b", re.IGNORECASE)
+_REMAINING = re.compile(r"\b(remaining|other|rest)\b", re.IGNORECASE)
+_EXCLUDED = re.compile(r"\b(other than|excluding|except)\b", re.IGNORECASE)
+
+
+def _referenced_driver(history: list[dict[str, str]]) -> str:
+    """Full name of the driver a follow-up refers to, e.g. 'Max' -> Max Verstappen."""
+    with connection() as cur:
+        cur.execute("SELECT DISTINCT driver_full_name FROM race_results")
+        names = [row[0] for row in cur.fetchall()]
+    for item in reversed(history):
+        text = item["content"].lower()
+        for name in names:
+            parts = name.lower().split()
+            if name.lower() in text or any(
+                re.search(rf"\b{re.escape(part)}\b", text) for part in parts
+            ):
+                return name
+    return ""
+
+
+def _borrow_complement_subject(message: str, history: list[dict[str, str]]) -> str:
+    """Turn 'the remaining races' into '... other than <driver>'."""
+    if not _REMAINING.search(message) or _EXCLUDED.search(message):
+        return message
+    driver = _referenced_driver(history)
+    return f"{message.rstrip(' ?.')} other than {driver}" if driver else message
+
+
+def _borrow_stat_cue(message: str, history: list[dict[str, str]]) -> str:
+    """Keep the statistic a follow-up asks about.
+
+    "where did cadillac finish then" after a constructors question means the
+    constructors championship, not a race finish; the rewriter often drops the
+    statistic, so copy the last one the user named.
+    """
+    if _NARRATIVE_HINTS.search(message) or _STAT_CUE.search(message):
+        return message
+    cue = ""
+    plain_question = ""
+    for item in reversed(history):
+        if item["role"] != "user":
+            continue
+        question = item["content"]
+        if not plain_question and not _STAT_CUE.search(question):
+            plain_question = question
+        if re.search(r"constructors?", question, re.IGNORECASE):
+            cue = "in the constructors championship"
+            break
+        if re.search(r"drivers?.{0,3}championship|standings?", question, re.IGNORECASE):
+            cue = "in the drivers championship"
+            break
+    if not cue:
+        return message
+    base = plain_question if _META_FOLLOW_UP.search(message) and plain_question else message
+    return f"{base.rstrip(' ?.')} {cue}"
 
 
 def _contextual_message(req: ChatRequest) -> str:
@@ -216,8 +289,10 @@ def _contextual_message(req: ChatRequest) -> str:
         return req.message
     if not (len(req.message.split()) <= 6 or _FOLLOW_UP.search(req.message)):
         return req.message
-    resolved = rewrite_query(req.message, _history_pairs(req))
-    return resolved.strip() or req.message
+    history = _history_pairs(req)
+    resolved = rewrite_query(req.message, history).strip() or req.message
+    resolved = _borrow_stat_cue(resolved, history)
+    return _borrow_complement_subject(resolved, history)
 
 
 def _elapsed_ms(trace) -> float:
