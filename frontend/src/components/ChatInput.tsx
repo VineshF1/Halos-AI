@@ -21,13 +21,19 @@ export default function ChatInput({
     }
   }, [disabled]);
 
+  useEffect(() => {
+    if (!value && inputRef.current) {
+      inputRef.current.style.height = "auto";
+    }
+  }, [value]);
+
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (value.trim() && !disabled) onSend();
   }
 
   function handleKeyDown(e: React.KeyboardEvent) {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSubmit(e);
     }
