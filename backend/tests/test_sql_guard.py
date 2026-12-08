@@ -3,7 +3,12 @@ query from touching anything but a read-only SELECT."""
 
 import pytest
 
-from sql_pipeline import _clean_sql, validate_sql
+from sql_pipeline import (
+    _clean_sql,
+    _distinct_rows,
+    _single_standing_sentence,
+    validate_sql,
+)
 
 
 @pytest.mark.parametrize("sql", [
@@ -88,3 +93,26 @@ def test_format_answer_retries_when_rows_present_but_answer_denies(monkeypatch):
 
     assert "no matching" not in answer.lower()
     assert len(calls) == 2
+
+
+def test_single_standing_row_is_formatted_in_code():
+    rows = [{"team_name": "Cadillac", "total": 0.0, "championship_rank": 11}]
+    assert _single_standing_sentence(rows) == (
+        "Cadillac finished in 11th position with 0 points."
+    )
+
+
+def test_single_standing_needs_a_rank_column():
+    assert _single_standing_sentence([{"team_name": "Haas", "total": 32.0}]) is None
+
+
+def test_distinct_rows_collapses_repeated_entities():
+    rows = [
+        {"driver_full_name": "Esteban Ocon"},
+        {"driver_full_name": "Esteban Ocon"},
+        {"driver_full_name": "Rafael Camara"},
+    ]
+    assert _distinct_rows(rows) == [
+        {"driver_full_name": "Esteban Ocon"},
+        {"driver_full_name": "Rafael Camara"},
+    ]

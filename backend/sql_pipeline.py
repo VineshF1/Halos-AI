@@ -77,8 +77,23 @@ _SQL_SYSTEM = (
     "   OR word_similarity('abu dhabi', r.circuit) > 0.4)\n"
     "Use spaced words in the trigram argument, not the joined-up spelling.\n"
     "Alias aggregates (COUNT(*) AS total) so the answer is readable.\n"
+    "A roster question ('who drove for <team>', 'which drivers raced for <team>')\n"
+    "must return SELECT DISTINCT driver_full_name: race_results has one row per\n"
+    "driver per race, so without DISTINCT the same driver repeats.\n"
+    "A driver can change teams mid-season and appear under two teams in one\n"
+    "season. Group standings by driver (driver_code, driver_full_name) only, or\n"
+    "that driver's points split across two rows.\n"
+    "'Other than X' or 'the remaining races' excludes X: add\n"
+    "driver_full_name NOT ILIKE '%X%' to the winner filter.\n"
+    "Never AND two different driver_full_name filters in one query: that asks\n"
+    "for one driver who is also the other and returns zero rows. Filter by\n"
+    "team and season instead, or use OR when either driver will do.\n"
     "Standings MUST query the championship_points view, which unions race and\n"
     "sprint points. Never sum race_results for a championship total.\n"
+    "A 'where did <team> finish' question is a standings question: rank every\n"
+    "team by total points for that season and return the named team's rank.\n"
+    "New entries (Cadillac, Audi, Racing Bulls) are F1 teams; never answer\n"
+    "NOT_F1 for a named team. If the season is omitted use the latest.\n"
     "A position question (P1/P2/P3, 'leader') must compute a rank column with\n"
     "RANK() OVER (ORDER BY SUM(points) DESC) and filter on it, so the result row\n"
     "carries the position itself.\n"
@@ -120,6 +135,13 @@ _SQL_SYSTEM = (
     "GROUP BY driver_code, driver_full_name"
     ") ranked WHERE driver_full_name ILIKE '%verstappen%';\n"
     "The outer SELECT may only use the subquery's column names, never table aliases.\n"
+    "-- Where did Haas finish in the constructors championship?\n"
+    "SELECT team_name, total, championship_rank FROM ("
+    "SELECT team_name, SUM(points) AS total, "
+    "RANK() OVER (ORDER BY SUM(points) DESC) AS championship_rank "
+    "FROM championship_points "
+    "WHERE season = (SELECT max(season) FROM races) GROUP BY team_name"
+    ") ranked WHERE team_name ILIKE '%haas%';\n"
     "-- 2026 constructor standings\n"
     "SELECT team_name, SUM(points) AS total FROM championship_points "
     "WHERE season = 2026 GROUP BY team_name ORDER BY total DESC;"
@@ -224,6 +246,45 @@ def execute(sql: str) -> list[dict[str, Any]]:
 # Answer formatting
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _distinct_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse identical rows so a repeated driver does not hide the rest."""
+    seen: set[tuple] = set()
+    unique: list[dict[str, Any]] = []
+    for row in rows:
+        key = tuple(sorted(row.items()))
+        if key not in seen:
+            seen.add(key)
+            unique.append(row)
+    return unique
+
+
+def _ordinal(value: int) -> str:
+    if 10 <= value % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(value % 10, "th")
+    return f"{value}{suffix}"
+
+
+def _single_standing_sentence(rows: list[dict[str, Any]]) -> str | None:
+    """Format a one-row standings result in code; the model misreads rank 11."""
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    name = next(
+        (v for k, v in row.items() if k.lower() in ("team_name", "driver_full_name")), None
+    )
+    rank = next((v for k, v in row.items() if "rank" in k.lower()), None)
+    points = next((v for k, v in row.items() if k.lower() in ("total", "points")), None)
+    if not isinstance(name, str):
+        return None
+    if not isinstance(rank, (int, float)) or isinstance(rank, bool):
+        return None
+    if not isinstance(points, (int, float)) or isinstance(points, bool):
+        return None
+    return f"{name} finished in {_ordinal(int(rank))} position with {points:g} points."
+
+
 def _looks_complete(text: str) -> bool:
     """A short answer with no terminal punctuation is usually a truncated thought."""
     stripped = text.strip()
@@ -233,10 +294,14 @@ def _looks_complete(text: str) -> bool:
 
 
 def format_answer(question: str, sql: str, rows: list[dict[str, Any]]) -> str:
-    shown = rows[:SQL_MAX_ROWS_IN_PROMPT]
+    unique = _distinct_rows(rows)
+    standing = _single_standing_sentence(unique)
+    if standing:
+        return standing
+    shown = unique[:SQL_MAX_ROWS_IN_PROMPT]
     note = ""
-    if len(rows) > len(shown):
-        note = f"\n(Only the first {len(shown)} of {len(rows)} rows are shown.)"
+    if len(unique) > len(shown):
+        note = f"\n(Only the first {len(shown)} of {len(unique)} rows are shown.)"
     messages = [
         {
             "role": "system",
@@ -247,6 +312,9 @@ def format_answer(question: str, sql: str, rows: list[dict[str, Any]]) -> str:
                 "For standings, give the position (first, second, third) and the points. "
                 "Name the entity in the result: use driver_full_name or team_name when "
                 "the column is present. A rank number alone is not an answer. "
+                "When the results contain several distinct entities (for example "
+                "every driver who raced for a team), name all of them, not just the "
+                "first. "
                 "Do not mention a team unless the results include a team column. "
                 "Reply with one complete sentence ending in a period, including the "
                 "key numbers. Name the driver, team, race and season when the results "
