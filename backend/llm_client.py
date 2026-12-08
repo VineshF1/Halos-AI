@@ -109,7 +109,9 @@ _rerank_breaker = _CircuitBreaker("rerank", CIRCUIT_BREAKER_THRESHOLD, CIRCUIT_B
 _client = OpenAI(
     api_key=NVIDIA_API_KEY,
     base_url=NVIDIA_BASE_URL,
-    timeout=httpx.Timeout(connect=5.0, read=LLM_TIMEOUT_SECONDS, write=10.0, pool=5.0),
+    # A plain number, not httpx.Timeout: newer SDKs ship against httpx2 and
+    # reject a Timeout built from the standalone httpx package.
+    timeout=LLM_TIMEOUT_SECONDS,
     max_retries=0,  # retries are handled here so they are visible and counted
 )
 
