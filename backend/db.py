@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -27,6 +28,11 @@ _MAX_CONNECTIONS = 8
 _pools: dict[str, pool.ThreadedConnectionPool] = {}
 _lock = threading.Lock()
 
+# Neon closes idle connections server-side while psycopg2 still reports them
+# open. Probe a connection that has been idle before handing it out.
+_STALE_AFTER_SECONDS = 45.0
+_last_used: dict[int, float] = {}
+
 
 def _get_pool(conn_str: str) -> pool.ThreadedConnectionPool:
     existing = _pools.get(conn_str)
@@ -38,14 +44,31 @@ def _get_pool(conn_str: str) -> pool.ThreadedConnectionPool:
         return _pools[conn_str]
 
 
+def _discard(conn_str: str, conn) -> None:
+    _last_used.pop(id(conn), None)
+    _get_pool(conn_str).putconn(conn, close=True)
+
+
 def _checkout(conn_str: str):
     """Get a live connection, replacing ones the server has dropped."""
-    for attempt in range(2):
+    for attempt in range(3):
         conn = _get_pool(conn_str).getconn()
-        if conn.closed == 0:
-            return conn
-        _get_pool(conn_str).putconn(conn, close=True)
-        log.warning("Discarded closed pooled connection (attempt %d)", attempt + 1)
+        if conn.closed:
+            _discard(conn_str, conn)
+            log.warning("Discarded closed pooled connection (attempt %d)", attempt + 1)
+            continue
+        last = _last_used.get(id(conn))
+        if last is not None and time.monotonic() - last > _STALE_AFTER_SECONDS:
+            try:
+                with conn.cursor() as probe:
+                    probe.execute("SELECT 1")
+                conn.rollback()
+            except psycopg2.Error:
+                _discard(conn_str, conn)
+                log.warning("Discarded stale pooled connection (attempt %d)", attempt + 1)
+                continue
+            _last_used[id(conn)] = time.monotonic()
+        return conn
     raise psycopg2.OperationalError("No live database connection available")
 
 
@@ -73,6 +96,7 @@ def connection(*, readonly: bool = False, dict_rows: bool = False) -> Iterator:
     finally:
         if cursor is not None:
             cursor.close()
+        _last_used[id(conn)] = time.monotonic()
         _get_pool(conn_str).putconn(conn)
 
 
@@ -91,3 +115,4 @@ def close_pools() -> None:
         for conn_pool in _pools.values():
             conn_pool.closeall()
         _pools.clear()
+        _last_used.clear()
