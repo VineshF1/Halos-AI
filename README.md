@@ -4,15 +4,15 @@ Halos AI answers Formula 1 questions in natural language. F1 questions split
 into two kinds that need different machinery, so the app runs two pipelines
 behind a router and returns one answer with the sources it used.
 
-- **Trivia and explanation** â€” "What is the Drag Reduction System?", "Why is
+- **Trivia and explanation** — "What is the Drag Reduction System?", "Why is
   Monaco considered a special race?" These need prose. The question is embedded,
   matched against 2,489 chunks from 106 Wikipedia pages with BM25 and pgvector,
   reranked by a cross-encoder, then answered only from the retrieved passages
   with inline `[1]` citations back to the source page.
-- **Statistics** â€” "Who won the 2026 Abu Dhabi Grand Prix?", "Which constructor
+- **Statistics** — "Who won the 2026 Abu Dhabi Grand Prix?", "Which constructor
   scored the most points in 2024?" These need exact numbers. The question becomes
   a SQL query over 137 races, 2,784 race results and 612 sprint results
-  (2021â€“2026), executed in a read-only transaction, and the result set is
+  (2021–2026), executed in a read-only transaction, and the result set is
   summarised in prose.
 
 A result has to come from a row and an explanation has to come from a paragraph.
@@ -28,7 +28,7 @@ no latency. `classify_query()` in `backend/app.py` applies the rules in order.
    "describe", "meaning" or "biography" route to retrieval, so "tell me about
    the 2024 season" is answered from prose despite the year and the word
    "season".
-2. **Results words route to SQL next.** A rank ("p1"â€“"p12"), "standings",
+2. **Results words route to SQL next.** A rank ("p1"–"p12"), "standings",
    "championship", "points", "wins", "pole", "podium" or "constructors" routes
    to SQL even when the sentence starts with "who is", so "who is P2 in the
    drivers championship" queries the results tables.
@@ -36,7 +36,7 @@ no latency. `classify_query()` in `backend/app.py` applies the rules in order.
    "who is Sergio Perez" stays a narrative question.
 4. **Otherwise the question is scored.** A statistics keyword adds one, a
    four-digit year adds one, a known circuit name (Monaco, Monza, Silverstone,
-   Spa, Suzuka, â€¦) adds one. A score of one or more routes to SQL.
+   Spa, Suzuka, …) adds one. A score of one or more routes to SQL.
 5. **Everything else defaults to retrieval**, which can answer or refuse openly.
 
 Two edge cases are handled outside the router. A question naming a venue ("pole
@@ -52,8 +52,8 @@ previous question, "who won the remaining races" keeps the excluded driver
 ("other than Max Verstappen"), and a complaint such as "i asked about the team"
 reuses the previous question with that statistic. A rewrite that shares no word
 with the original is rejected, so an entity cannot be replaced by a
-hallucinated spelling. F1 shorthand is expanded before retrieval ("ot" â†’
-overtaking, "drs" â†’ drag reduction system, "vsc" â†’ virtual safety car).
+hallucinated spelling. F1 shorthand is expanded before retrieval ("ot" →
+overtaking, "drs" → drag reduction system, "vsc" → virtual safety car).
 
 ## Measured results
 
@@ -85,65 +85,70 @@ would need harder multi-entity questions.
 ## Architecture
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"primaryTextColor": "#e2e8f0", "textColor": "#e2e8f0", "lineColor": "#94a3b8", "edgeLabelBackground": "#111c2e"}}}%%
 flowchart TB
-    subgraph INGESTION["Ingestion"]
-        A["106 Wikipedia pages"] --> B["Playwright scraper"]
-        B --> C["Token-aware chunker"]
-        C --> D["nemotron-3.5-embed-8b<br/>4096-d"]
-        D --> E["Neon + pgvector"]
+    subgraph canvas["Halos AI"]
+        direction TB
+        subgraph offline["Offline ingestion"]
+            W["106 Wikipedia pages"] --> CH["Chunk + embed<br/>2,489 chunks, 4096-d"]
+            CH --> PG[("Neon<br/>pgvector + tsvector")]
+        end
+
+        Q["Question + history"] --> API["FastAPI<br/>sanitise, rate limit, trace"]
+        API --> RT{"Router"}
+
+        RT -->|trivia| TR["Rewrite, then embed"]
+        TR --> HY["BM25 + pgvector<br/>RRF fusion"]
+        HY --> RR["Cross-encoder rerank"]
+        RR --> GEN["Grounded answer<br/>with citations"]
+
+        RT -->|statistics| SQ["LLM writes SQL"]
+        SQ --> SG["SELECT-only<br/>cost cap"]
+        SG --> EX["READ ONLY execute"]
+        EX --> GEN
+        SG -.->|invalid SQL| SQ
+
+        PG -.-> HY
+        PG -.-> EX
+
+        GEN --> OUT["Reply + sources"]
     end
 
-    subgraph QUERY["Query"]
-        F["Question"] --> G["FastAPI<br/>sanitize Â· rate limit Â· trace"]
-        G --> H{"Router"}
-        H -->|trivia| R["Query rewrite"]
-        R --> I["Embed"]
-        I --> J["BM25 + pgvector<br/>RRF fusion"]
-        J --> K["Cross-encoder rerank"]
-        K --> L["LLM<br/>grounded + cited"]
-        H -->|stats| S1["LLM â†’ SQL"]
-        S1 --> S2["Validate<br/>SELECT-only"]
-        S2 --> S3["EXPLAIN cost guard"]
-        S3 --> S4["Execute READ ONLY"]
-        S4 --> L
-        S3 -.->|error / too costly| S1
-        L --> Z["Answer + sources"]
-    end
+    style canvas fill:#0d1117,stroke:#334155,stroke-width:1px,color:#f8fafc
+    style offline fill:#111c2e,stroke:#334155,color:#cbd5e1
+    linkStyle default stroke:#94a3b8,stroke-width:1.5px
 
-    style INGESTION fill:#eff6ff,stroke:#3b82f6,stroke-width:2px,color:#1e3a8a
-    style QUERY fill:#fefce8,stroke:#eab308,stroke-width:2px,color:#713f12
+    classDef source fill:#78350f,stroke:#f59e0b,color:#fef3c7
+    classDef ingest fill:#1e3a8a,stroke:#60a5fa,color:#dbeafe
+    classDef store fill:#14532d,stroke:#34d399,color:#dcfce7
+    classDef api fill:#4c1d95,stroke:#a78bfa,color:#f3e8ff
+    classDef retrieve fill:#164e63,stroke:#22d3ee,color:#cffafe
+    classDef sql fill:#7c2d12,stroke:#fb923c,color:#ffedd5
+    classDef answer fill:#831843,stroke:#f472b6,color:#fce7f3
 
-    classDef source fill:#fde68a,stroke:#d97706,color:#78350f
-    classDef ingest fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
-    classDef store fill:#dcfce7,stroke:#16a34a,color:#14532d
-    classDef api fill:#ede9fe,stroke:#7c3aed,color:#4c1d95
-    classDef retrieve fill:#cffafe,stroke:#0891b2,color:#164e63
-    classDef sql fill:#ffedd5,stroke:#ea580c,color:#7c2d12
-    classDef answer fill:#fce7f3,stroke:#db2777,color:#831843
-
-    class A source
-    class B,C,D ingest
-    class E store
-    class F,G,H api
-    class R,I,J,K retrieve
-    class S1,S2,S3,S4 sql
-    class L,Z answer
+    class W source
+    class CH ingest
+    class PG store
+    class Q,API,RT api
+    class TR,HY,RR retrieve
+    class SQ,SG,EX sql
+    class GEN,OUT answer
 ```
 
 ## Stack
 
-- **Backend** â€” Python, FastAPI, Uvicorn
-- **Models** â€” `nvidia/nemotron-3.5-bolt-e4b` (chat),
+- **Backend** — Python, FastAPI, Uvicorn
+- **Models** — `nvidia/nemotron-3.5-bolt-e4b` (chat),
   `nvidia/nemotron-3.5-embed-8b` (4096-d embeddings),
   `nvidia/nemotron-3.5-rerank-1b` (cross-encoder) via NVIDIA NIM
-- **Data** â€” PostgreSQL (Neon) with pgvector and `tsvector` full-text search
-- **Ingestion** â€” Playwright for the knowledge base, FastF1 for results
-- **Frontend** â€” React, TypeScript, Vite, Tailwind CSS
+- **Data** — PostgreSQL (Neon) with pgvector and `tsvector` full-text search
+- **Ingestion** — Playwright for the knowledge base, FastF1 for results
+- **Frontend** — React, TypeScript, Vite, Tailwind CSS
 
 ## Data coverage
 
 - Knowledge base: 106 Wikipedia pages, 2,489 embedded chunks
-- Statistics: seasons 2021â€“2026, 137 races, 2,784 race results,
+- Statistics: seasons 2021–2026, 137 races, 2,784 race results,
   612 sprint results across 30 sprint events, 2,783 qualifying results
 - Championship totals come from `championship_points`, a view that unions race
   and sprint points; summing `race_results` alone understates every season
@@ -176,7 +181,7 @@ counters and latency histograms in Prometheus format.
 - Off-topic questions are refused before generation when the closest chunk is
   semantically far and no chunk contains every query term; the threshold
   (`RETRIEVAL_MIN_SIMILARITY`, cosine 0.44) was calibrated on the gold set,
-  where on-topic questions scored â‰¥ 0.478 and off-topic â‰¤ 0.411
+  where on-topic questions scored ≥ 0.478 and off-topic ≤ 0.411
 
 ## Limits
 
@@ -197,7 +202,7 @@ python backend/sql_ingestion.py --seasons 2026
 python backend/rag_ingestion.py
 python backend/reembed.py            # only after changing embedding model
 
-pytest backend/tests                 # 72 tests, no network required
+pytest backend/tests                 # 86 tests, no network required
 ruff check backend
 python backend/smoke_test.py         # live end-to-end check
 python backend/eval/run_eval.py      # writes eval/report.md
